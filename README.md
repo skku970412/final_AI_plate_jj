@@ -1,92 +1,40 @@
-# PaddleOCR License Plate Service
+# 번호판 인식 API · YOLOv8 + PaddleOCR
 
-YOLOv8 탐지 + PaddleOCR 인식으로 번호판을 추론하는 FastAPI 서비스입니다. 기존 프로젝트를 건드리지 않고 독립 실행할 수 있는 최소 구조입니다.
+이미지에서 번호판 위치를 찾고 문자열과 경계 상자를 반환하는 FastAPI 서비스입니다. 저장소에 [학습 가중치](models/license_plate/)와 [샘플 이미지](samples/)가 있어 저장소 워커나 카메라를 연결하기 전에 추론부터 확인할 수 있습니다.
 
-## 구조
+## 이미지 한 장으로 확인하기
 
-```
-paddle_plate_service/
-├── app/               # FastAPI + 모델 로직
-├── models/license_plate/best.pt  # YOLO 가중치
-├── samples/           # 예제 이미지
-├── requirements.txt
-└── sample_infer.py    # 단일 이미지 추론 스크립트
-```
+PaddlePaddle과 PaddleOCR의 호환 버전을 설치할 수 있는 Python 환경이 필요합니다. 최초 실행에서는 OCR 모델 다운로드가 필요할 수 있습니다.
 
-추가 스크립트
-- `tools/storage_infer.py`: GCS `uploads/`를 폴링해 새 이미지가 생기면 로컬 모델로 추론 → `plate_num/<파일>.txt` 저장 → bbox 크롭을 `cropped_img/`에 저장 → bbox/plate 텍스트가 그려진 이미지를 `finded_img/`에 저장 → `processed/` 또는 `failed/`로 이동 → (성공 시) Firebase Realtime DB `plate-detected-now/`에 `{plate, timestamp}` 푸시.
-- `scripts/run_storage_infer.sh`: venv 활성화, 기본 env 세팅 후 `storage_infer` 실행. `storage_key/*.json` 중 첫 키를 자동 사용.
-
-## 설치
-
-```bash
-cd /home/work/llama_young/paddle_plate_service
+```sh
 python -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+OCR_USE_GPU=0 python sample_infer.py samples/example2.jpg
 ```
 
-## 실행
+[CPU 테스트](scripts/run_smoke_cpu.sh)는 `bash scripts/run_smoke_cpu.sh`로 실행합니다. [테스트 코드](tests/test_smoke.py)는 두 이미지의 인식 문자열과 검출 영역이 이미지 경계 안에 있는지 검사합니다.
 
-```bash
-source venv/bin/activate
-PYTHONPATH=. uvicorn app.main:app --host 0.0.0.0 --port 8010
+## HTTP로 호출하기
+
+첫 번째 터미널에서 `python -m uvicorn app.main:app --port 8010`을 실행한 뒤 다른 터미널에서 요청합니다.
+
+```sh
+curl http://127.0.0.1:8010/healthz
+curl -F "image=@samples/example2.jpg" http://127.0.0.1:8010/v1/recognize
 ```
 
-## 단일 이미지 추론
+번호판을 잘못 읽으면 [영역 보정 스크립트](generate_bbox_v1.py)를 실행해 `outputs/bbox_v1/`의 원본 크롭, 수평 보정 결과, OCR 시각화를 차례로 대조하세요. 검출 위치가 틀린 경우와 문자 인식이 틀린 경우를 구분할 수 있습니다.
 
-```bash
-source venv/bin/activate
-PYTHONPATH=. python sample_infer.py samples/example2.jpg
-```
+## 스토리지 연동
 
-출력에 번호판 텍스트, bbox, 처리 시간 등이 JSON 형태로 표시됩니다.
+[스토리지 워커](tools/storage_infer.py)는 입력 파일을 처리하고 결과를 기록한 뒤 원본을 성공 또는 실패 경로로 이동합니다. 테스트 버킷과 별도 입력 경로에서 먼저 확인하세요.
 
-### 샘플 추론 결과
+| 설정 | 용도 |
+| --- | --- |
+| `MODEL_PATH`, `MODEL_BASE_DIR` | YOLO 가중치와 기준 디렉터리 |
+| `GOOGLE_APPLICATION_CREDENTIALS`, `BUCKET_NAME` | 로컬 서비스 계정 파일 경로와 대상 버킷 |
+| `UPLOAD_PREFIX`, `PROCESSED_PREFIX`, `FAILED_PREFIX` | 입력 및 처리 상태별 경로 |
+| `FIREBASE_DB_URL`, `POLL_INTERVAL` | 결과를 기록할 데이터베이스와 조회 주기 |
 
-- `samples/example.jpg` → plate `00둥0202`, bbox `[486,1748,2194,2595]`, 총 3.18s
-- `samples/example2.jpg` → plate `30무7575`, bbox `[1933,1707,2167,1810]`, 총 2.31s
-
-## bbox 크롭 + 수평 보정 + OCR 결과 저장 (v1)
-
-샘플 이미지를 대상으로 YOLO bbox를 크롭하고, 엣지 기반 사각형 추정으로 번호판을 수평 보정한 뒤 OCR까지 돌려 결과 이미지를 저장합니다.
-
-```bash
-source venv/bin/activate
-PYTHONPATH=. python generate_bbox_v1.py
-```
-
-결과 폴더 구조:
-
-- `outputs/bbox_v1/crops/` : YOLO bbox로 잘라낸 원본 크롭
-- `outputs/bbox_v1/rectified/` : 사각형 추정으로 평행하게 보정한 번호판
-- `outputs/bbox_v1/viz/` : 보정 이미지 위에 OCR 결과 텍스트를 그린 시각화
-
-현재 샘플 기준 생성 파일 예시:
-
-- `outputs/bbox_v1/rectified/example_rectified.jpg` (plate≈`03두2902`)
-- `outputs/bbox_v1/rectified/example2_rectified.jpg` (plate 추론 실패 시 기본 라벨 `plate`)
-
-## 스토리지 업로드 감시 + 추론 + Firebase 기록
-
-필수 준비
-- `storage_key/`에 서비스 계정 JSON 배치 (없으면 `GOOGLE_APPLICATION_CREDENTIALS` 직접 지정)
-- 기본 버킷/프리픽스: `plate-detection-b7ac6.firebasestorage.app` / `uploads/`
-
-실행
-
-```bash
-./scripts/run_storage_infer.sh
-```
-
-동작
-- 새 객체 발견 → 추론 → `plate_num/<파일명>.txt` 저장, bbox 크롭 `cropped_img/`, bbox+plate 텍스트를 그린 이미지 `finded_img/` 저장 → GCS `processed/`(또는 실패 시 `failed/`)로 이동.
-- 성공 시 Firebase Realtime DB `plate-detected-now/`에 `{ "plate": "...", "timestamp": <epoch> }` 형태로 push (기본 DB URL: `https://plate-detection-b7ac6-default-rtdb.firebaseio.com`).
-
-환경변수(선택)
-- `BUCKET_NAME` `UPLOAD_PREFIX` `PROCESSED_PREFIX` `FAILED_PREFIX` `POLL_INTERVAL`
-- `DETECTION_CONF` (기본 0.2로 스크립트에서 설정)
-- `FIREBASE_DB_URL` (기본 `https://plate-detection-b7ac6-default-rtdb.firebaseio.com`)
-- `PLATE_OUTPUT_DIR` (기본 `plate_num`)
-- `FINDED_IMG_DIR` (기본 `finded_img`)
-- `CROPPED_IMG_DIR` (기본 `cropped_img`)
+[모델 구현](app/model.py) · [API 정의](app/main.py) · [응답 스키마](app/schemas.py)
